@@ -1,331 +1,66 @@
-## System Architecture
+# Megatron v2 architecture
 
-### Architecture Diagram
+The application is a modular FastAPI service with same-origin static assets. MongoDB holds durable state. There is one active provider per application instance. A model call is optional and isolated from approval and persistence.
 
-![System Architecture Diagram](Image/Architecture-Diagram.png)
-
-
-### Architecture Overview
-
-The system follows a layered architecture with clear separation between frontend, backend API, core services, data stores, and external services. The mapping decision process uses a **4-step pipeline** that progressively refines column-to-field mappings using heuristics, semantic search, and LLM reasoning.
-
----
-
-### Component Explanations
-
-#### **1. Frontend Layer** (Blue)
-
-The frontend is a single-page application built with vanilla HTML, CSS, and JavaScript. It provides four main interfaces:
-
-- **Mapping Page**
-  - **Purpose**: Primary interface for CSV upload and mapping generation
-  - **Functionality**: 
-    - Accepts tenant name and CSV file upload
-    - Displays generated mappings with confidence scores
-    - Provides review interface with approve/reject/correct actions
-    - Enables task saving and final mapping download
-  - **User Flow**: Upload → Review → Approve/Correct → Download
-
-- **Memory Management Page**
-  - **Purpose**: CRUD operations for mapping memory records
-  - **Functionality**:
-    - View active/disabled memory records
-    - Create, edit, or delete mappings
-    - Queue pending changes before bulk commit
-    - Filter by status (ACTIVE/DISABLED)
-  - **Data Flow**: Changes queued → Bulk commit → MongoDB update → Index rebuild
-
-- **Saved Tasks Page**
-  - **Purpose**: Persist and resume in-progress mapping reviews
-  - **Functionality**:
-    - Save current review state with task name
-    - List all saved tasks with status
-    - Resume incomplete tasks
-    - Mark tasks as completed or delete them
-  - **Storage**: MongoDB `saved_tasks` collection
-
-- **Training Page**
-  - **Purpose**: Bulk ingestion of pre-mapped data for system learning
-  - **Functionality**:
-    - Upload Excel/CSV files with source columns and target fields
-    - Calculate mapping accuracy
-    - Save mismatches to memory for future reference
-    - Update heuristic table and FAISS index
-
-**Communication**: All frontend pages communicate with the Backend API via REST endpoints.
-
----
-
-#### **2. Backend API Layer** (Green)
-
-- **FastAPI Backend**
-  - **Technology**: FastAPI framework with Uvicorn ASGI server
-  - **Purpose**: RESTful API server handling all HTTP requests
-  - **Key Features**:
-    - CORS middleware for cross-origin requests
-    - Request validation using Pydantic models
-    - Global state management (TARGETS, MEMORY_TABLE, FAISS_INDEX, TARGET_EMBEDDINGS)
-    - Startup initialization sequence (schema load, memory load, index build)
-
-- **Global State**
-  - **Components**:
-    - `TARGETS`: Loaded target schema fields from JSON
-    - `MEMORY_TABLE`: Pandas DataFrame for fast heuristic lookups
-    - `FAISS_INDEX`: In-memory vector index for semantic search
-    - `TARGET_EMBEDDINGS`: Pre-computed embeddings for target fields
-  - **Initialization**: Loaded at startup, rebuilt when memory changes
-
-**API Endpoints**:
-- `/upload/` - CSV file upload and preview
-- `/profile/` - Column profiling
-- `/map/` - Generate mappings
-- `/review/*` - Review workflow (start, submit, finalize)
-- `/memory/*` - Memory CRUD operations
-- `/tasks/*` - Saved tasks management
-- `/train/ingest/` - Training data ingestion
-
----
-
-#### **3. Core Services Layer** (Yellow)
-
-##### **Ingestion Service**
-- **Purpose**: Parse and extract data from uploaded CSV files
-- **Functionality**:
-  - Reads CSV files and extracts sample rows
-  - Validates file format and structure
-  - Prepares data for profiling
-- **Output**: Column names and sample data rows
-
-##### **Profiler Service**
-- **Purpose**: Analyze source columns and infer characteristics
-- **Functionality**:
-  - **Data Type Inference**: Detects numeric, date, boolean, string types
-  - **Statistical Analysis**: 
-    - Null ratio calculation
-    - Uniqueness ratio (distinct values / total rows)
-    - Average and maximum length for strings
-  - **Output**: `ColumnProfile` objects with inferred metadata
-
-##### **Decision Engine** (4-Step Pipeline)
-
-The decision engine is the core intelligence of the system, using a cascading approach:
-
-**Step 1: Heuristic Match**
-- **Purpose**: Fast exact/fuzzy matching against historical mappings
-- **Method**: 
-  - Normalized string matching (case-insensitive, spaces → underscores)
-  - RapidFuzz fuzzy matching for typos/variations
-  - Direct lookup in heuristic table (pandas DataFrame)
-- **Output**: If match found with high confidence → **auto-approve**; else → Step 2
-
-**Step 2: Memory Vector Search**
-- **Purpose**: Semantic similarity search using FAISS
-- **Method**:
-  - Converts source column to embedding using Sentence Transformers
-  - Searches FAISS index for similar historical mappings
-  - Returns top-K candidates with similarity scores
-- **Dependencies**: 
-  - FAISS Index (in-memory vector database)
-  - Target Embeddings (for comparison)
-- **Output**: If strong match → proceed; else → Step 3
-
-**Step 3: Target Schema Similarity**
-- **Purpose**: Compare source column against all target fields
-- **Method**:
-  - Embedding-based similarity between source column and target field descriptions
-  - Uses pre-computed target embeddings
-  - Ranks candidates by semantic similarity
-- **Dependencies**:
-  - Vector Store Service (embedding generation)
-  - Target Schema Service (schema loading)
-- **Output**: If clear winner → proceed; else → Step 4
-
-**Step 4: LLM Reasoning**
-- **Purpose**: Advanced disambiguation using large language models
-- **Method**:
-  - Sends column profile + top candidates to OpenRouter API
-  - LLM analyzes context and selects best target field
-  - Provides confidence score and explanation
-- **Dependencies**:
-  - LLM Service (OpenRouter API client)
-  - Rate limiting and caching
-- **Output**: Final mapping decision with confidence score
-
-**Decision Classification**:
-- **Auto-Approve** (confidence ≥ 0.95): Direct mapping, no review needed
-- **Needs Review** (0.8 ≤ confidence < 0.95): User review required
-- **Unmapped** (confidence < 0.8): No suitable target found
-
-##### **Memory Service**
-- **Purpose**: Persistent storage and retrieval of mapping history
-- **Functionality**:
-  - **CRUD Operations**: Create, read, update, delete memory records
-  - **Status Management**: ACTIVE (used in inference) vs DISABLED (archived)
-  - **Audit Trail**: All changes logged to `audit_memory` collection
-  - **Heuristic Table Building**: Converts MongoDB records to pandas DataFrame for fast lookups
-- **Storage**: MongoDB collections (`memory`, `audit_memory`)
-- **Immutability**: Updates create new records and disable old ones
-
-##### **Vector Store Service**
-- **Purpose**: FAISS index management for semantic search
-- **Functionality**:
-  - **Index Building**: Converts memory records to embeddings and builds FAISS index
-  - **Semantic Search**: Finds similar mappings using cosine similarity
-  - **Index Rebuilding**: Updates index when memory changes
-- **Technology**: FAISS (Facebook AI Similarity Search)
-- **Embedding Model**: Sentence Transformers `all-MiniLM-L6-v2`
-
-##### **Target Schema Service**
-- **Purpose**: Load and manage target schema definitions
-- **Functionality**:
-  - Loads target fields from `target_schema.json`
-  - Generates embeddings for all target fields
-  - Validates required fields in mappings
-  - Provides schema metadata (categories, descriptions, data types)
-
-##### **LLM Service**
-- **Purpose**: Integration with OpenRouter API for LLM calls
-- **Functionality**:
-  - **API Communication**: OpenAI-compatible requests to OpenRouter
-  - **Rate Limiting**: 
-    - Per-minute limit (default: 30 RPM)
-    - Per-day limit (default: 14,400 RPD)
-  - **Caching**: Response caching to reduce duplicate API calls
-  - **Retry Logic**: Exponential backoff on failures
-  - **Fallback**: Graceful degradation if API unavailable
-- **Models Supported**: GPT-4o-mini, Gemini, Claude, etc.
-
-##### **Training Service**
-- **Purpose**: Bulk ingestion of pre-mapped training data
-- **Functionality**:
-  - Parses Excel/CSV files with source columns and target fields
-  - Compares against current system predictions
-  - Calculates accuracy metrics
-  - Saves mismatches to memory for learning
-  - Triggers index rebuilds after ingestion
-
----
-
-#### **4. Data Stores Layer** (Purple)
-
-##### **MongoDB Database** (`mapper_db`)
-
-- **`memory` Collection**
-  - **Purpose**: Store all mapping history records
-  - **Schema**:
-    - `source_column`: Source column name
-    - `target_field`: Mapped target field name
-    - `confidence`: Mapping confidence score
-    - `status`: ACTIVE or DISABLED
-    - `tenant_name`: Multi-tenant filtering
-    - `category`: Field category
-    - `usage_count`: How many times used
-    - `memory_source`: Origin (system, human, training, manual)
-  - **Query Pattern**: Only ACTIVE records used in inference
-
-- **`audit_memory` Collection**
-  - **Purpose**: Audit trail for all memory changes
-  - **Functionality**: Tracks creates, updates, and deletes with timestamps
-  - **Use Case**: Compliance, debugging, change history
-
-- **`saved_tasks` Collection**
-  - **Purpose**: Persist in-progress mapping reviews
-  - **Schema**:
-    - `task_name`: User-defined task name
-    - `tenant_name`: Associated tenant
-    - `mapping_data`: Serialized mapping state
-    - `review_status`: SAVED or COMPLETED
-    - `created_date`, `updated_date`: Timestamps
-
----
-
-#### **5. In-Memory Structures Layer** (Orange)
-
-These structures are loaded at startup and kept in memory for fast access:
-
-- **Heuristic Table**
-  - **Type**: Pandas DataFrame
-  - **Purpose**: Fast exact/fuzzy matching lookups
-  - **Structure**: Indexed by normalized source column names
-  - **Update**: Rebuilt when memory records change
-  - **Performance**: O(1) lookup time for exact matches
-
-- **FAISS Index**
-  - **Type**: FAISS vector index (IndexFlatL2)
-  - **Purpose**: Semantic similarity search
-  - **Structure**: 
-    - Vector embeddings of memory records
-    - Index-to-memory record mapping
-  - **Update**: Rebuilt when memory records change
-  - **Performance**: Fast approximate nearest neighbor search
-
-- **Target Embeddings**
-  - **Type**: NumPy array of embeddings
-  - **Purpose**: Pre-computed embeddings for all target fields
-  - **Generation**: Created at startup using Sentence Transformers
-  - **Usage**: Compared against source column embeddings in Step 3
-
----
-
-#### **6. External Services Layer** (Red)
-
-##### **OpenRouter API**
-- **Purpose**: LLM inference for advanced mapping decisions
-- **Endpoint**: `https://openrouter.ai/api/v1/chat/completions`
-- **Model**: Configurable (default: `openai/gpt-4o-mini`)
-- **Authentication**: API key required
-- **Features**: 
-  - OpenAI-compatible interface
-  - Access to multiple LLM providers
-  - Rate limiting and cost management
-
-##### **Sentence Transformers**
-- **Purpose**: Generate embeddings for semantic search
-- **Model**: `all-MiniLM-L6-v2` (default)
-  - Lightweight, fast, 384-dimensional embeddings
-  - Good balance of speed and accuracy
-- **Usage**: 
-  - Converts text (column names, descriptions) to vectors
-  - Used for both memory records and target fields
-
----
-
-### Data Flow Patterns
-
-#### **1. Mapping Generation Flow**
-```
-CSV Upload → Ingestion Service → Profiler Service → Decision Engine
-  → [Step 1: Heuristic] → [Step 2: Vector Search] → [Step 3: Schema Similarity] 
-  → [Step 4: LLM] → Final Mapping → Frontend Review
+```mermaid
+flowchart TD
+  UI[Browser] --> API[Scoped API]
+  API --> S[Immutable schema version]
+  API --> P[Positional source profile]
+  API --> R[Template rule snapshot]
+  S --> D[Exact and alias checks]
+  P --> D
+  R --> D
+  D -->|Unresolved| H[Lexical and optional dense retrieval]
+  H --> F[Reciprocal rank fusion]
+  F -->|Authorized| L[Provider adapter]
+  L --> V[Local selection validation]
+  V --> Q[Durable draft]
+  D -->|Exact or conflict| Q
+  F -->|Local| Q
+  Q --> A[Explicit reviewer actions]
+  A --> O[Required field checks]
+  O --> E[Immutable export]
+  O -->|Learning enabled| M[Idempotent promotion]
+  I[Reviewed training diff] --> M
+  M --> R
 ```
 
-#### **2. Memory Update Flow**
-```
-User Feedback → Memory Service → MongoDB (memory collection)
-  → Rebuild Heuristic Table → Rebuild FAISS Index → Update Global State
-```
+## Contracts
 
-#### **3. Training Flow**
-```
-Excel/CSV Upload → Training Service → Compare Predictions
-  → Save Mismatches → Memory Service → Rebuild Indexes
-```
+- `backend/main.py` composes the server, identity guard, bounded mapping capacity and MongoDB lifecycle. Ordinary sync handlers run in FastAPI's thread pool. Two mapping jobs per process are admitted concurrently. The browser never posts an authoritative proposal.
+- `backend/services/ingestion.py` and `profiler.py` validate bounded uploads and preserve positional identity. Uploaded source values are transient. The stored profile includes aggregate statistics. Source headers, imported names and schema metadata are stored and may be sensitive.
+- `target_schema.py` normalizes names for lookup and validates metadata. A version has a content digest and unique workspace/name/version key. Only the optional example loader translates legacy healthcare-specific markers. Category and type are metadata, not hard validation of cell contents.
+- `decision.py` uses exact name/alias checks and approved scoped rules first. Conflicts defer to review. For remaining sources, RapidFuzz lexical and memory results plus optional normalized FAISS inner-product retrieval are merged by reciprocal rank with constant 60. The top five carry per-channel rank and score. Fuzzy proposals use a provisional score and gap threshold. These scores are never approval probabilities.
+- `vector_store.py` caches up to four target indexes in process, keyed by workspace, schema ID and digest. Memory uses exact and fuzzy rules without a global vector pool. The local model is loaded once when configured. Query encoding is batched for unresolved sources.
+- `llm_service.py` owns the versioned instructions, bounded metadata packet, call count and deadline, duplicate-key detection, strict response schema and ID membership check. Invalid responses do not substitute another target. TLS is verified. Each provider error stops additional calls for that file. There is no automatic retry, shared quota, paid fallback or unvalidated response cache. The deadline bounds admission and response acceptance. HTTP phase timeouts are not a hard wall-clock cancellation mechanism.
+- `review.py` enforces explicit approve, correct or omit decisions. Exact proposals also require a reviewer. Named drafts survive restarts. Finalization uses optimistic concurrency and a digest for safe replay. The CSV contains one-based source positions, quoted cells and separately labeled exceptions. A leading apostrophe protects risky spreadsheet prefixes and changes those exported strings. The original names remain available in the review.
+- `training.py` checks target membership and quarantines conflicting labels before any promotion. `memory.py` stores one versioned event log per schema ID and normalized template. A replacement and its history are one conditional MongoDB document write. A 12 MiB guard bounds each log. High-volume deployments need archiving or transactional partitions.
 
-#### **4. Task Persistence Flow**
-```
-Review State → Save Task → MongoDB (saved_tasks) → Resume Later
-  → Restore State → Continue Review
-```
+## Adding an adapter
 
----
+Implement `Provider.complete(system, data, timeout) -> Completion` and a public `name` in [providers.py](backend/services/providers.py). The server can receive a custom provider directly with `create_app(settings, db, provider=...)`. For environment-based configuration add a factory accepting `Settings` and the shared HTTPX client to `ADAPTERS`. Keep model-specific payload and response processing inside the adapter. API keys must stay out of logs and prompts. Return usage only when known, preserve the served model identifier, and reject truncated or refused responses.
 
-### Key Design Decisions
+The adapter returns raw selection JSON as text. A successful example is `{"action":"select","candidate_id":"C1","reason":"name_match"}`. Abstention is `{"action":"abstain","candidate_id":null,"reason":"ambiguous"}`. The domain validator owns the candidate set. A valid ID and supported reason type do not prove semantic correctness. Add mock wire tests in [tests/test_providers.py](tests/test_providers.py).
 
-1. **4-Step Cascading Pipeline**: Starts with fast heuristics, escalates to expensive LLM only when needed
-2. **In-Memory Structures**: Heuristic table and FAISS index for sub-millisecond lookups
-3. **Immutable Memory**: Updates create new records, preserving audit trail
-4. **Multi-Tenant Support**: All mappings tagged with tenant_name for isolation
-5. **Rate-Limited LLM**: Prevents API quota exhaustion with configurable limits
-6. **Graceful Degradation**: System works without LLM (heuristics only) or MongoDB (in-memory only)
+## API map
 
----
+All paths below are relative to `/api`. Use a bearer token when access keys are configured. Schema IDs are opaque and refer to one immutable version. The generated OpenAPI contract is available at `/openapi.json`.
+
+| Operations | Routes |
+|---|---|
+| Bootstrap and workspace management | GET `/bootstrap`, POST `/workspaces`, PUT `/workspaces/{id}/model-permission` |
+| Register and list versions | POST or GET `/workspaces/{id}/schemas`, GET `/schemas/{schema_id}` |
+| Profile or create a draft | POST `/schemas/{schema_id}/profile` or `/runs` under the schema |
+| Save and finalize | GET, PUT or DELETE `/schemas/{schema_id}/runs/{run_id}`. PUT with `?final=true` finalizes |
+| Learning and export | POST `.../runs/{run_id}/learn` and GET `.../runs/{run_id}/export` |
+| Templates and rules | GET or PUT `/schemas/{schema_id}/memory`, GET `/schemas/{schema_id}/runs` with template filter |
+| Training | POST `/schemas/{schema_id}/training` and POST `.../training/{preview_id}/commit` |
+
+A draft records the memory revision used for suggestions. A stale rule revision blocks learning until reconciled. Finalization and learning are separate durable steps. A failed promotion leaves a pending marker and a downloadable finalized document. Retrying a committed operation cannot duplicate its rule event.
+
+## Operational boundaries
+
+Run statistics include route counts, duration, provider attempts, usage when present and model outcomes. OpenTelemetry spans cover runs, dense retrieval and selection. An exporter is not configured by default. Structured completion records omit raw rows and prompts. No accuracy or payment dashboard is implied. Limit logs and database access to authorized operators.
+
+The current build targets a local, single-instance workflow. Workspace keys are broad within one workspace. No hosted identity service, per-person permissions, background import queue, cross-worker spend ledger, model fine-tuning, empirical calibration, or production-scale benchmarks are included. The offline [evaluation](evaluation/run.py) is deliberately separate from database writes.

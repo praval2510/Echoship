@@ -1,5 +1,11 @@
 # Environment and secrets (do not commit)
-# .env
+.env
+.env.*
+!.env.example
+.uv-cache/
+.pytest_cache/
+.ruff_cache/
+.local/
 .env.local
 .env.*.local
 

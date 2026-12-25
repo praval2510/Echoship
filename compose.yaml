@@ -1,0 +1,27 @@
+services:
+  mongodb:
+    image: mongo:8.0
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  app:
+    build: .
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      MONGO_URI: mongodb://mongodb:27017
+      MEGATRON_ADMIN_KEY: ${MEGATRON_ADMIN_KEY:?Provide a private admin key of at least 24 characters}
+      MEGATRON_WORKSPACE_KEYS: ${MEGATRON_WORKSPACE_KEYS:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-disabled}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+volumes:
+  mongo-data:

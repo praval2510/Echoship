@@ -1,117 +1,48 @@
-"""
-Column profiling and data type inference.
+"""Keep original headers and positions. Never include cell values in a profile."""
 
-This module analyzes uploaded CSV data to infer column characteristics:
-- Data types (number, string, date, boolean)
-- Statistical properties (null ratio, length, uniqueness)
-- Sample values for preview
+import re
+from datetime import date
 
-These profiles are used by the matching system to score compatibility with target fields.
-"""
-from typing import List, Dict, Any
-import pandas as pd
-import numpy as np
+from fastapi import HTTPException
 
-from backend import config
-from backend.models import ColumnProfile
+from backend.services.ingestion import table
 
 
-def infer_dtype(series: pd.Series) -> str:
-    """
-    Infer the data type of a pandas Series by analyzing its values.
-    
-    Uses a hierarchical approach with configurable thresholds:
-    1. Check if values are numeric (90% threshold)
-    2. Check if values are dates (60% threshold)
-    3. Check if values are boolean-like (80% threshold)
-    4. Default to string if none match
-    
-    Args:
-        series: Pandas Series containing column data
-    
-    Returns:
-        Inferred data type: "number", "date", "boolean", or "string"
-    """
-    # Step 1: Attempt to convert to numeric
-    # errors="coerce" converts non-numeric values to NaN
-    numeric_ratio = pd.to_numeric(series, errors="coerce").notna().mean()
-    if numeric_ratio >= config.NUMERIC_RATIO_THRESHOLD:
+def infer_dtype(values):
+    if not values:
+        return "unknown"
+    if {v.lower() for v in values} <= {"0", "1", "true", "false", "yes", "no"}:
+        return "boolean-like"
+    if any(re.fullmatch(r"0\d+", v) for v in values):
+        return "string"
+    if all(re.fullmatch(r"-?\d+(?:\.\d+)?", v) for v in values):
         return "number"
-    
-    # Step 2: Attempt to parse as datetime
-    # Lower threshold (0.6) because date formats vary widely
-    datetime_ratio = pd.to_datetime(series, errors="coerce").notna().mean()
-    if datetime_ratio >= config.DATE_RATIO_THRESHOLD:
+    try:
+        for v in values:
+            date.fromisoformat(v)
         return "date"
-    
-    # Step 3: Check for boolean-like values
-    # Convert to lowercase strings and check for common boolean patterns
-    lowered = series.dropna().astype(str).str.lower()
-    bool_ratio = lowered.isin(["true", "false", "yes", "no", "0", "1"]).mean() if not lowered.empty else 0
-    if bool_ratio >= config.BOOLEAN_RATIO_THRESHOLD:
-        return "boolean"
-    
-    # Step 4: Default to string for everything else
-    return "string"
+    except ValueError:
+        return "string"
 
 
-def profile_columns(rows: List[Dict[str, Any]]) -> List[ColumnProfile]:
-    """
-    Analyze CSV rows and create profiles for each column.
-    
-    For each column, calculates:
-    - Inferred data type
-    - Null ratio (proportion of missing values)
-    - Average and maximum string lengths
-    - Uniqueness ratio (proportion of unique values)
-    - Sample values (first 5 rows)
-    
-    Args:
-        rows: List of dictionaries representing CSV rows (column name → value)
-    
-    Returns:
-        List of ColumnProfile objects, one per column
-    """
-    # Handle empty input
+def profile(data, ext):
+    headers, rows = table(data, ext, preview=True)
     if not rows:
-        return []
-    
-    # Convert to pandas DataFrame for easier analysis
-    df = pd.DataFrame(rows)
-    profiles: List[ColumnProfile] = []
-    
-    # Profile each column
-    for col in df.columns:
-        series = df[col]
-        
-        # Calculate null ratio (proportion of missing values)
-        null_ratio = series.isna().mean()
-        
-        # Infer the data type
-        inferred = infer_dtype(series)
-        
-        # Calculate length statistics (for string columns)
-        # Convert all values to strings to measure length
-        lengths = series.dropna().astype(str).str.len()
-        avg_len = float(lengths.mean()) if not lengths.empty else None
-        max_len = int(lengths.max()) if not lengths.empty else None
-        
-        # Calculate uniqueness ratio (proportion of unique values)
-        # High ratio = mostly unique (e.g., IDs), low ratio = many duplicates
-        uniqueness_ratio = series.nunique(dropna=True) / len(series) if len(series) else 0
-        
-        # Extract sample values (first 5 rows) for preview
-        
-        # Create profile object
+        raise HTTPException(422, "Source files need at least one data row")
+    profiles = []
+    for i, name in enumerate(headers):
+        if any(ord(ch) < 32 for ch in name):
+            raise HTTPException(422, "Control characters in headers are unsupported")
+        values = [r[i].strip() for r in rows if r[i].strip()]
         profiles.append(
-            ColumnProfile(
-                name=col,
-                inferred_dtype=inferred,
-                null_ratio=float(null_ratio),
-                avg_length=avg_len,
-                max_length=max_len,
-                uniqueness_ratio=float(uniqueness_ratio)
-            )
+            {
+                "ordinal": i,
+                "name": name,
+                "dtype": infer_dtype(values),
+                "sample_count": len(rows),
+                "null_ratio": 1 - len(values) / len(rows),
+                "uniqueness_ratio": len(set(values)) / len(values) if values else 0,
+                "max_length": max(map(len, values), default=0),
+            }
         )
-    
     return profiles

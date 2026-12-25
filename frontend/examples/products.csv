@@ -1,0 +1,6 @@
+field_name,description,datatype,category,required,aliases
+product_id,Unique product identifier,string,Product,yes,SKU|Item code
+product_name,Customer-facing name,string,Product,yes,Item title
+unit_price,Price for one unit,decimal,Pricing,no,Retail price
+stock_quantity,Number of items available,integer,Inventory,no,Qty available
+manufacturer,Company that made the item,string,Supplier,no,Maker

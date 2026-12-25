@@ -1,0 +1,9 @@
+*
+!backend/
+!backend/**
+!frontend/
+!frontend/**
+!target_schema.json
+!requirements.lock
+**/__pycache__/
+**/.env

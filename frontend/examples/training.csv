@@ -1,0 +1,4 @@
+source_field_name,target_field_name
+Price each,unit_price
+Vendor item,product_id
+Units in stock,stock_quantity

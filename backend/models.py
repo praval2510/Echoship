@@ -1,270 +1,72 @@
-"""
-Pydantic models for data structures used throughout the application.
+from typing import Annotated, Literal
 
-These models define the schema for:
-- Source column profiles and characteristics
-- Target field definitions
-- Mapping decisions and candidate scores
-- API request/response models
-- MongoDB memory, audit_memory, and saved_tasks documents
-"""
-from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field, field_validator
-from datetime import datetime
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+Name = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$"),
+]
 
 
-def _coerce_optional_str(v: Any) -> str:
-    """Coerce value to str for optional string fields (JSON may have false/null)."""
-    if v is None or isinstance(v, bool):
-        return ""
-    if isinstance(v, str):
-        return v
-    return str(v)
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class ColumnProfile(BaseModel):
-    """Profile of a source column with inferred characteristics."""
-    name: str
-    inferred_dtype: str
-    null_ratio: float
-    avg_length: Optional[float] = None
-    max_length: Optional[int] = None
-    uniqueness_ratio: float
+class Workspace(StrictModel):
+    name: Name
+    allow_llm: bool = False
 
 
-class TargetField(BaseModel):
-    """Definition of a target field in the destination schema."""
-    field_name: str
-    description: Optional[str] = ""
-    datatype: Optional[str] = ""
-    category: Optional[str] = ""
-    required: Optional[str] = "false"
+class ModelPermission(StrictModel):
+    allow_llm: bool = Field(strict=True)
 
-    @field_validator("description", "datatype", "category", "required", mode="before")
+
+class TargetField(StrictModel):
+    field_name: Name
+    field_id: Name | None = None
+    description: str = Field(default="", max_length=1500)
+    datatype: str = Field(default="", max_length=80)
+    category: str = Field(default="", max_length=160)
+    required: bool = False
+    condition: str = Field(default="", max_length=200)
+    aliases: list[Name] = Field(default_factory=list, max_length=25)
+
+    @field_validator("required", mode="before")
     @classmethod
-    def coerce_str_fields(cls, v: Any) -> str:
-        return _coerce_optional_str(v)
+    def parse_required(cls, value):
+        marker = str(value).strip().casefold()
+        if marker in {"y", "yes", "true", "1"}:
+            return True
+        if marker in {"n", "no", "false", "0", ""}:
+            return False
+        raise ValueError("Unknown required marker")
 
-
-class CandidateScore(BaseModel):
-    """Score for a source column matched against a target field."""
-    target: TargetField
-    total_score: float
-    breakdown: Dict[str, float]
-    source_column: str
-    boosted: bool = False
-
-
-class MappingDecision(BaseModel):
-    """Final mapping decision for a source column."""
-    source_column: str
-    selected_target: Optional[TargetField] = None
-    decision: str
-    confidence: float
-    explanation: Optional[str] = ""
-    candidates: List[CandidateScore] = Field(default_factory=list)
-
-
-# ============================================================================
-# API Request/Response Models
-# ============================================================================
-
-class FileUploadResponse(BaseModel):
-    columns: List[str]
-    sample_rows: List[Dict[str, Any]]
-
-
-class ProfileResponse(BaseModel):
-    profiles: List[ColumnProfile]
-
-
-class MappingRequest(BaseModel):
-    profiles: List[ColumnProfile]
-    tenant_name: Optional[str] = ""
-
-    @field_validator("tenant_name")
+    @field_validator("aliases", mode="before")
     @classmethod
-    def validate_tenant_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("tenant_name is required and cannot be empty")
-        return v.strip()
+    def parse_aliases(cls, value):
+        return [v.strip() for v in value.split("|") if v.strip()] if isinstance(value, str) else value
 
 
-class MappingResponse(BaseModel):
-    mappings: List[MappingDecision]
+class Resolution(StrictModel):
+    ordinal: int = Field(ge=0, strict=True)
+    action: Literal["approve", "correct", "omit"]
+    target: Name | None = None
 
 
-class FeedbackRequest(BaseModel):
-    source_column: str
-    approved_target: str
-    notes: Optional[str] = ""
-    tenant_name: Optional[str] = ""
-    confidence: float = 1.0
+class ReviewEdit(StrictModel):
+    revision: int = Field(ge=0, strict=True)
+    title: Name
+    actions: list[Resolution] = Field(max_length=200)
+    exceptions: dict[Name, Name] = Field(default_factory=dict, max_length=5000)
+    learn: bool = False
 
 
-class HistoryRecord(BaseModel):
-    source_column: str
-    approved_target: str
-    category: Optional[str] = ""
-    datatype: Optional[str] = ""
-    description: Optional[str] = ""
-    tenant_name: Optional[str] = ""
+class RuleEdit(StrictModel):
+    revision: int = Field(ge=0, strict=True)
+    source: Name
+    target: Name | None
+    template: Name = "default"
 
 
-class HistoryResponse(BaseModel):
-    records: List[HistoryRecord]
-
-
-# ============================================================================
-# Review Workflow Models
-# ============================================================================
-
-class ReviewAction(BaseModel):
-    source_column: str
-    original_target: Optional[str] = None
-    action: str
-    corrected_target: Optional[str] = None
-    notes: str = ""
-
-
-class ReviewSubmission(BaseModel):
-    session_id: str
-    tenant_name: str
-    reviews: List[ReviewAction]
-
-    @field_validator("tenant_name")
-    @classmethod
-    def validate_tenant_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("tenant_name is required and cannot be empty")
-        return v.strip()
-
-
-class ReviewStartRequest(BaseModel):
-    mappings: MappingResponse
-    tenant_name: str
-
-    @field_validator("tenant_name")
-    @classmethod
-    def validate_tenant_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("tenant_name is required and cannot be empty")
-        return v.strip()
-
-
-class FinalApprovalRequest(BaseModel):
-    session_id: str
-
-
-class TrainingIngestionRequest(BaseModel):
-    tenant_name: str
-    category: Optional[str] = ""
-
-    @field_validator("tenant_name")
-    @classmethod
-    def validate_tenant_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("tenant_name is required and cannot be empty")
-        return v.strip()
-
-
-class MappingDownloadResponse(BaseModel):
-    mappings: List[Dict[str, Any]]
-    tenant_name: str
-    timestamp: str
-
-
-# ============================================================================
-# MongoDB Memory Models
-# ============================================================================
-
-class MemoryContext(BaseModel):
-    """Context metadata for a memory record."""
-    tenant_name: Optional[str] = ""
-    category: Optional[str] = ""
-    approval_source: Optional[str] = "system"
-    timestamp: Optional[str] = ""
-
-
-class MemoryRecord(BaseModel):
-    """
-    In-memory representation of a MongoDB memory document.
-    Used for heuristic matching and vector search.
-    """
-    source_column: str
-    target_field: str
-    confidence: float
-    context: MemoryContext
-    status: str = "ACTIVE"
-    usage_count: int = 1
-    memory_source: str = "system"
-    created_date: Optional[str] = ""
-
-
-# ============================================================================
-# Memory Management API Models
-# ============================================================================
-
-class MemoryCreateRequest(BaseModel):
-    """Request to create a new memory record."""
-    source_column: str
-    target_field: str
-    tenant_name: str = ""
-    category: str = ""
-    memory_source: str = "manual"
-
-
-class MemoryUpdateRequest(BaseModel):
-    """Request to update a memory record (disable old + insert new)."""
-    memory_id: str
-    source_column: str
-    new_target_field: str
-    tenant_name: str = ""
-    category: str = ""
-
-
-class MemoryDeleteRequest(BaseModel):
-    """Request to delete (disable) a memory record."""
-    memory_id: str
-
-
-class PendingChange(BaseModel):
-    """A single pending change in the bulk commit queue."""
-    action: str  # "CREATE", "UPDATE", "DELETE"
-    data: Dict[str, Any]
-
-
-class BulkCommitRequest(BaseModel):
-    """Request to commit all pending changes in bulk."""
-    changes: List[PendingChange]
-
-
-# ============================================================================
-# Saved Tasks Models
-# ============================================================================
-
-class SaveTaskRequest(BaseModel):
-    """Request to save a mapping review task."""
-    task_name: str
-    tenant_name: str
-    mapping_data: List[Dict[str, Any]]
-
-    @field_validator("tenant_name")
-    @classmethod
-    def validate_tenant_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("tenant_name is required")
-        return v.strip()
-
-    @field_validator("task_name")
-    @classmethod
-    def validate_task_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("task_name is required")
-        return v.strip()
-
-
-class UpdateTaskStatusRequest(BaseModel):
-    """Request to update a saved task status."""
-    task_id: str
-    review_status: str  # "SAVED", "COMPLETED"
+class CommitImport(StrictModel):
+    revision: int = Field(ge=0, strict=True)

@@ -1,52 +1,90 @@
-"""
-CSV file ingestion and parsing.
+"""Bounded in-memory readers for schema definitions, crosswalks and source previews."""
 
-Handles reading and parsing uploaded CSV files, extracting column headers
-and sample rows for preview and profiling.
-"""
 import csv
-from io import StringIO
-from typing import List, Dict, Any
+import io
+import zipfile
+from itertools import islice
+from pathlib import Path
 
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile
+
+MAX_BYTES = 5 * 1024 * 1024
+MAX_ROWS = 5000
+MAX_COLS = 200
 
 
-def read_csv_preview(file: UploadFile, sample_rows: int = 50) -> Dict[str, Any]:
-    """
-    Read uploaded CSV file and extract headers plus sample rows.
-    
-    This function:
-    - Decodes the file content (handles encoding issues gracefully)
-    - Parses CSV format using DictReader (column name → value mapping)
-    - Extracts only a sample of rows to avoid loading large files into memory
-    - Resets file pointer so the file can be re-read if needed
-    
-    Args:
-        file: FastAPI UploadFile object containing the CSV file
-        sample_rows: Number of rows to sample (default: 50)
-    
-    Returns:
-        Dictionary with:
-        - "columns": List of column names (headers)
-        - "sample_rows": List of dictionaries, each representing a row
-    """
-    # Read file content and decode as UTF-8
-    # errors="replace" handles encoding issues by replacing invalid characters
-    # This makes the function tolerant of "dirty" CSV files
-    content = file.file.read().decode("utf-8", errors="replace")
-    
-    # Parse CSV using DictReader (creates dict per row: column_name → value)
-    reader = csv.DictReader(StringIO(content))
-    headers = reader.fieldnames or []
-    headers = [header.lower().replace(' ', '_') for header in headers]
-    
-    # Extract sample rows (limit to avoid memory issues with large files)
-    rows: List[Dict[str, Any]] = []
-    for _, row in zip(range(sample_rows), reader):
-        rows.append(row)
-    
-    # Reset file pointer to beginning so file can be re-read if needed
-    # (e.g., for profiling after preview)
-    file.file.seek(0)
-    
-    return {"columns": headers, "sample_rows": rows}
+def read_upload(file: UploadFile):
+    data = file.file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "Maximum file size is 5 MiB")
+    if not data:
+        raise HTTPException(422, "File is empty")
+    return data, Path(file.filename or "").suffix.lower()
+
+
+def _spreadsheet(data, ext):
+    if ext == ".xlsx":
+        import openpyxl
+
+        stream = io.BytesIO(data)
+        with zipfile.ZipFile(stream) as archive:
+            if len(archive.infolist()) > 500 or sum(x.file_size for x in archive.infolist()) > 32 * 1024**2:
+                raise HTTPException(413, "Expanded workbook exceeds limits")
+        book = openpyxl.load_workbook(stream, read_only=True, data_only=True, keep_links=False)
+        try:
+            sheet = book.worksheets[0]
+            if (sheet.max_column or 0) > MAX_COLS or (sheet.max_row or 0) > MAX_ROWS + 1:
+                raise HTTPException(413, "Workbook exceeds dimension limits")
+            yield from sheet.iter_rows(values_only=True)
+        finally:
+            book.close()
+    else:
+        import xlrd
+
+        book = xlrd.open_workbook(file_contents=data, on_demand=True)
+        try:
+            sheet = book.sheet_by_index(0)
+            if sheet.ncols > MAX_COLS or sheet.nrows > MAX_ROWS + 1:
+                raise HTTPException(413, "Workbook exceeds dimension limits")
+            for i in range(sheet.nrows):
+                yield sheet.row_values(i)
+        finally:
+            book.release_resources()
+
+
+def table(data, ext, *, preview=False):
+    if ext not in {".csv", ".xlsx", ".xls"}:
+        raise HTTPException(422, "Choose a CSV, XLSX or XLS file")
+    try:
+        reader = (
+            csv.reader(io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline=""), strict=True)
+            if ext == ".csv"
+            else _spreadsheet(data, ext)
+        )
+        rows = []
+        for row in islice(reader, 51 if preview else MAX_ROWS + 2):
+            if len(row) > MAX_COLS or len(rows) > MAX_ROWS:
+                raise HTTPException(413, "Limit is 200 columns and 5,000 imported records")
+            cells = [str(v) if v is not None else "" for v in row]
+            if not rows and (not cells or any(not v.strip() or len(v) > 200 for v in cells)):
+                raise HTTPException(422, "Supply nonempty headers of at most 200 characters")
+            if rows and not any(v.strip() for v in cells):
+                continue
+            if rows and len(cells) != len(rows[0]):
+                raise HTTPException(422, f"Wrong column count on row {len(rows) + 1}")
+            rows.append(cells)
+        if not rows:
+            raise HTTPException(422, "Missing header row")
+        return rows[0], rows[1:]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "Cannot parse file. Use UTF-8 CSV or a valid Excel workbook.") from exc
+
+
+def records(data, ext):
+    headers, rows = table(data, ext)
+    keys = [h.strip().casefold().replace(" ", "_") for h in headers]
+    if len(set(keys)) != len(keys):
+        raise HTTPException(422, "Duplicate metadata headers")
+    return [dict(zip(keys, row, strict=True)) for row in rows]

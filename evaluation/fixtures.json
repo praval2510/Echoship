@@ -1,0 +1,26 @@
+[
+  {
+    "domain": "catalogue",
+    "fields": [{"field_name":"product_id","aliases":["SKU"]},"unit_price","manufacturer","stock_quantity"],
+    "training": {"Retail amount":"unit_price"},
+    "expected": {"SKU":"product_id","Manufacturer":"manufacturer","Retail amount":"unit_price","Qty on hand":"stock_quantity","internal comment":null}
+  },
+  {
+    "domain": "payroll",
+    "fields": [{"field_name":"employee_id","aliases":["Payroll code"]},"base_salary","start_date","department"],
+    "training": {"Staff no":"employee_id"},
+    "expected": {"Payroll code":"employee_id","Start Date":"start_date","Staff no":"employee_id","Dept":"department","badge shade":null}
+  },
+  {
+    "domain": "provider",
+    "fields": ["location_npi","practitioner_npi","organization_npi","location_city","location_zip_code"],
+    "training": {"Site identifier":"location_npi"},
+    "expected": {"Location City":"location_city","Site identifier":"location_npi","Practitioner NPI":"practitioner_npi","Postal code":"location_zip_code","NPI":null}
+  },
+  {
+    "domain": "logistics",
+    "fields": ["shipment_id","delivery_date","carrier","warehouse_id"],
+    "training": {"Site identifier":"warehouse_id"},
+    "expected": {"Shipment ID":"shipment_id","Carrier":"carrier","Site identifier":"warehouse_id","Delivery dt":"delivery_date","warehouse mood":null}
+  }
+]

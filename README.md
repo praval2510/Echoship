@@ -1,221 +1,95 @@
-# Mapper — Agentic Schema Mapping
+# Megatron
 
-An application that maps source CSV columns to a target schema using heuristics, semantic memory (FAISS), and LLM reasoning via the **OpenRouter API**. Upload a CSV, get suggested mappings, review or correct them, and train the system from your feedback.
+Map CSV and Excel column headers to a target schema you supply. Register versioned catalogues, import approved crosswalks, inspect ranked alternatives, save reviews and export a mapping CSV. The same engine works across domains. A product catalogue and the original 1,995-field healthcare schema are included as examples.
 
----
+Every column requires a human decision. An optional language model can suggest a candidate or abstain. It has no permissions to approve, store rules or run tools.
 
-## Demo & documentation
+## Run locally
 
-| Link | Description |
-|------|-------------|
-| [Demo video](https://drive.google.com/file/d/1D0iKdvP8UimkvgY3RdWcgkCjti0eQUVJ/view?usp=sharing) | End-to-end application walkthrough / usage demo |
-| [Additional documentation](SYSTEM_ARCHITECTURE.md) | System architecture, components, and design reference |
-| [Presentation pdf](https://drive.google.com/file/d/1z7wV4HKLAJ8o026sGwMZlw82Mdn1qzLv/view?usp=sharing) | High-level technical overview and Mapper product summary |
+Use Python 3.12 and a running MongoDB server. The default database is `megatron` on loopback. The API serves the UI. You do not need a separate frontend server, a model download or an API key.
 
----
-
-## Features
-
-- **CSV upload & profiling** — Ingest CSV files and infer column types, null ratios, uniqueness, and other metrices.
-- **Multi-step mapping pipeline** — Heuristics → memory (FAISS) → target schema similarity → **LLM disambiguation** (OpenRouter)
-- **Review workflow** — Approve, reject, or correct mappings; save tasks and resume later
-- **Memory & training** — Historical mappings stored in MongoDB; train from Excel/CSV for tenant-specific patterns
-- **Saved tasks** — Save in-progress reviews and complete them later
-
----
-
-## 🛠 Tech Stack
-
-| Layer        | Technology |
-|-------------|------------|
-| **Backend** | Python 3.x, FastAPI, Uvicorn |
-| **LLM**     | OpenRouter API (OpenAI-compatible: GPT-4o-mini, Gemini, Claude, etc.) |
-| **Database**| MongoDB (memory, audit, saved tasks) |
-| **Vector search** | FAISS, Sentence Transformers (`all-MiniLM-L6-v2`) |
-| **Matching** | RapidFuzz, Pandas, NumPy |
-| **Frontend**| Vanilla HTML/CSS/JS (no framework) |
-
----
-
-## 📋 Prerequisites
-
-- **Python 3.10+**
-- **MongoDB** (local or Atlas) — default: `mongodb://localhost:27017`
-- **OpenRouter API key** (see below)
-
----
-
-## 🚀 Installation
-
-### 1. Clone and enter the project
-
-```bash
-git clone https://github.com/kunal5711/Megatron.git
-cd Megatron
-```
-
-### 2. Create a virtual environment (recommended)
-
-```bash
-python -m venv .venv
-```
-
-**Windows (PowerShell):**
 ```powershell
-.\.venv\Scripts\Activate.ps1
+python -m venv .venv
+.venv\Scripts\python -m pip install --require-hashes -r requirements.lock
+.venv\Scripts\python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
-**Windows (CMD):**
-```cmd
-.venv\Scripts\activate.bat
+On macOS or Linux use `.venv/bin/python` instead. Open [Megatron](http://127.0.0.1:8000/). `GET /health` reports process liveness and `GET /ready` checks MongoDB and reports the active retrieval mode. Configuration is read at startup from environment variables and an optional local `.env`. Use [env.example](env.example) for variable names. Never reuse any database credential from an earlier checkout.
+
+**Optional container setup.** Set `MEGATRON_ADMIN_KEY` to a private random ASCII value of at least 24 characters in the shell or local `.env`. Run `docker compose up --build`. The local Compose definition creates a separate MongoDB volume and binds the app to loopback. This image includes the lexical engine. The Docker daemon is required.
+
+## Five-minute walkthrough
+
+1. On an empty installation click **Open example**. Alternatively, create a workspace and register [the product catalogue](frontend/examples/products.csv) in **Schemas**.
+2. In **Mapping**, use the sample supplier file or upload [supplier.csv](frontend/examples/supplier.csv). Inspect the proposals for SKU and Price each. The new review is saved as a draft.
+3. In **Training**, upload [training.csv](frontend/examples/training.csv). Check replacements, unknown targets and conflicting labels. Click **Approve changes**. Previews expire after one hour.
+4. Map the same supplier again. Price each now resolves to `unit_price` through memory. Change the template or register a different schema version to see an independent rule set.
+5. Approve, correct or explicitly omit every source. Save a draft and reopen it from **Reviews**. Resolve missing obligations or enter an exception reason. Optionally learn from these decisions. Finalize and download the CSV.
+
+Training stores reviewed examples by normalized source name. It does not update model weights. A change replaces an existing rule for that schema version and template. The memory page exposes history and disabling. Conflicts between an exact schema match and learned rule require review. Learning after finalization is an explicit, retryable operation. If memory changed meanwhile, review and apply the intended changes manually.
+
+## Register your own fields
+
+Supply UTF-8 CSV, XLSX, XLS, a JSON list of names, a JSON list of objects or an object with a `fields` array. The form supplies the schema name. The server assigns the next version on changed contents under the same name. There is no implicit migration of training examples.
+
+```json
+{
+  "fields": [
+    {"field_id":"emp-01","field_name":"employee_id","aliases":["Emp No","Payroll code"],"datatype":"string","required":true},
+    {"field_name":"start_date","category":"Employment","description":"First day on payroll","datatype":"date"}
+  ]
+}
 ```
 
-**macOS/Linux:**
-```bash
-source .venv/bin/activate
+Only `field_name` is mandatory. Optional columns are `field_id`, `aliases` (pipe-separated in spreadsheets), `description`, `category`, `datatype`, `required` and `condition`. Field IDs default to names and must be unique. Required markers accept yes/no, y/n, true/false and 1/0. Conditions are shown to reviewers and require a mapping or a recorded exception. They are never executed as code.
+
+Training CSV or Excel accepts `source_field_name,target_field_name` or `source_column,target_field`. Use one pair per row. A source file has a header and at least one data row. Keep input under 5 MiB and 200 columns. Only the first sheet is read. Imports support up to 5,000 rows. Source profiling examines the first 50 rows. Duplicate headers retain positions and cannot silently teach a rule.
+
+## Choose a model provider
+
+The default is `LLM_PROVIDER=disabled`. Configure one provider per server process, restart, then enable **Schemas → Workspace settings → Allow model access** as an admin. Check the opt-in box on a particular mapping. Both permissions are required.
+
+| LLM_PROVIDER | Protocol | Default base URL |
+|---|---|---|
+| `disabled` | Local only | None |
+| `openai` | [OpenAI Chat Completions](https://platform.openai.com/docs/api-reference/chat/create) | `https://api.openai.com/v1` |
+| `openrouter` | [OpenRouter Chat Completions](https://openrouter.ai/docs/api/reference/overview) | `https://openrouter.ai/api/v1` |
+| `openai-compatible` | Custom Chat Completions server | Set `LLM_BASE_URL` explicitly |
+| `anthropic` | [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create) | `https://api.anthropic.com/v1` |
+| `ollama` | [Ollama Chat](https://docs.ollama.com/api/chat) | `http://127.0.0.1:11434/api` |
+
+Set `LLM_MODEL` to a model available on that provider. Hosted endpoints require `LLM_API_KEY` and HTTPS. Keys are optional for loopback endpoints. Set a base URL without the final `/chat/completions`, `/messages` or `/chat` path. Chat Completions models must support JSON object mode and the completion limit. Unsupported capabilities or invalid output leave decisions for manual review. No cross-provider fallback occurs. Never reuse an API key after changing the endpoint to another provider.
+
+```dotenv
+LLM_PROVIDER=ollama
+LLM_MODEL=your-installed-model
+LLM_BASE_URL=http://127.0.0.1:11434/api
+LLM_MAX_CALLS=10
+LLM_DEADLINE_SECONDS=30
 ```
 
-### 3. Install dependencies
+A provider receives only the unresolved source header, inferred type and shortlisted target metadata. Names and descriptions may themselves contain sensitive information. Check policy before enabling access. Provider settings and secrets are server-side only. [Provider extension guide](SYSTEM_ARCHITECTURE.md#adding-an-adapter).
 
-```bash
-pip install -r requirements.txt
+## Local semantic retrieval
+
+Install `requirements-semantic.txt` into the same environment and set `EMBEDDING_MODEL` to a trusted local Sentence Transformers directory or cached model ID. For a cached model set `EMBEDDING_REVISION` to a pinned revision. The encoder uses local files only. Missing models degrade to lexical matching. Installing optional ML packages can be large. The base locks cover the core and test stack only.
+
+## Access and migration
+
+With no admin key, all loopback users are administrators. Keep this mode bound to loopback and do not put a proxy in front of it. For scoped access configure a private `MEGATRON_ADMIN_KEY` and optional `MEGATRON_WORKSPACE_KEYS` containing a JSON object mapping private bearer keys to workspace IDs. Find the ID under **Schemas → Workspace settings**. Each access key must be unique and at least 24 ASCII characters. Workspace keys allow mapping, importing and editing within that workspace. This is a development access model, with no user-level role separation. Use TLS and managed identity before shared deployment.
+
+This is a breaking v2 API. The original unscoped routes are retired. The default database is separate from the previous `mapper_db`. Existing data is untouched. To bring forward prior mappings, verify ownership, register the appropriate schema, export reviewed source/target pairs from your old system and import them through Training. Old saved tasks are not migrated automatically. Do not reuse the old example URI. Rotate any exposed historical credential and review access logs.
+
+## Verification
+
+```powershell
+.venv\Scripts\python -m pip install --require-hashes -r requirements-dev.lock
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\python -m evaluation.run
+.venv\Scripts\ruff check backend evaluation tests
+node --check frontend/app.js
 ```
 
-*(First run may take a few minutes while Sentence Transformers and FAISS download.)*
+The tests use simulated providers and an in-memory MongoDB substitute. The read-only evaluation compares local and trained behavior on synthetic catalogue, payroll, healthcare and logistics cases. It also reports results with the repeated training aliases excluded. This is a regression suite, not evidence of production accuracy.
 
-### 4. Environment variables
-
-Copy the example env file and add your keys:
-
-```bash
-# macOS / Linux
-cp env.example .env
-
-# Windows (PowerShell)
-Copy-Item env.example .env
-```
-
-Edit `.env` and set at least:
-
-- `OPENROUTER_API_KEY` — **Required for LLM-based mapping.** See [Getting an OpenRouter API key](#-getting-an-openrouter-api-key) below.
-- `MONGO_URI` — If MongoDB is not on `localhost:27017`.
-- `MONGO_DB_NAME` — Optional; default is `mapper_db`.
-
----
-
-## 🔑 Getting an OpenRouter API Key
-
-The app uses [OpenRouter](https://openrouter.ai) to call LLMs (e.g. GPT-4o-mini, Gemini, Claude) for mapping decisions. OpenRouter is **OpenAI-compatible**, so one key gives access to many models.
-
-### Step 1: Create an account
-
-1. Go to **[openrouter.ai](https://openrouter.ai)** and sign up (e.g. with Google/GitHub).
-
-### Step 2: Create an API key
-
-1. Open **[openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)**.
-2. Click **Create Key**.
-3. Set a **name** (e.g. `Mapper Hackathon`).
-4. Optionally set a **spending limit** and **expiration**.
-5. Copy the key — it is shown **only once** (format: `sk-or-v1-...`). Store it securely.
-
-### Step 3: Add the key to your app
-
-In your project `.env` (create from `env.example` if needed):
-
-```env
-OPENROUTER_API_KEY=sk-or-v1-your-key-here
-```
-
-Optional (defaults are fine for most setups):
-
-```env
-OPENROUTER_API_URL=https://openrouter.ai/api/v1/chat/completions
-OPENROUTER_MODEL=openai/gpt-4o-mini
-```
-
-Other models you can try: `google/gemini-flash-1.5`, `anthropic/claude-3-haiku`, etc. See [OpenRouter models](https://openrouter.ai/docs/features/models).
-
-**If you leave `OPENROUTER_API_KEY` empty:** the app still runs; mapping falls back to heuristics only (no LLM calls).
-
----
-
-## ▶️ How to Run
-
-### 1. Start MongoDB
-
-Ensure MongoDB is running locally, or that `MONGO_URI` in `.env` points to your instance (e.g. Atlas).
-
-### 2. Start the backend
-
-From the project root (with `.venv` activated):
-
-```bash
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
-```
-
-- API: **http://localhost:8000**
-- Docs: **http://localhost:8000/docs**
-
-*(First run may take a few minutes while Sentence Transformers and FAISS are loading.)*
-
-### 3. Open the frontend
-
-- Open `frontend/index.html` in a browser **http://127.0.0.1:5500/frontend/index.html**.
-
-Use the **Mapping** page: enter a tenant name, upload a CSV, and click **Generate** to get mappings. Use **Memory**, **Saved Tasks**, and **Training** as needed.
-
----
-
-## 📁 Project structure
-
-```
-Megatron/
-├── backend/
-│   ├── main.py           # FastAPI app, routes
-│   ├── config.py         # Env vars, OpenRouter & MongoDB settings
-│   ├── models.py         # Pydantic models
-│   └── services/
-│       ├── ingestion.py  # CSV read/preview
-│       ├── profiler.py   # Column profiling
-│       ├── target_schema.py  # Load schema, embeddings
-│       ├── decision.py   # Heuristics + memory + LLM pipeline
-│       ├── llm_service.py    # OpenRouter API client
-│       ├── memory.py     # MongoDB memory CRUD
-│       ├── vector_store.py  # FAISS index
-│       └── training.py   # Training data ingestion
-├── frontend/
-│   ├── index.html
-│   ├── style.css
-│   └── app.js
-├── target_schema.json    # Target field definitions (large)
-├── requirements.txt
-├── env.example           # Copy to .env and add your keys
-└── README.md
-```
-
----
-
-## ⚙️ Configuration reference (.env)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OPENROUTER_API_KEY` | *(none)* | **Required for LLM.** Get from [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys). |
-| `OPENROUTER_API_URL` | `https://openrouter.ai/api/v1/chat/completions` | OpenRouter endpoint. |
-| `OPENROUTER_MODEL` | `openai/gpt-4o-mini` | Model ID (e.g. `google/gemini-flash-1.5`). |
-| `MONGO_URI` | `mongodb://localhost:27017` | MongoDB connection string. |
-| `MONGO_DB_NAME` | `mapper_db` | Database name. |
-| `LLM_MAX_RPM` | `30` | Max LLM requests per minute. |
-| `LLM_MAX_RPD` | `14400` | Max LLM requests per day. |
-| `ENABLE_LLM_CACHE` | `1` | Set to `0` to disable response cache. |
-| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Model for FAISS embeddings. |
-
----
-
-## 🧪 Quick health check
-
-- **API:** `GET http://localhost:8000/` → `{"status":"ok","message":"Mapper Phase 3 API"}`
-- **Targets:** `GET http://localhost:8000/targets/` → list of target fields
-- **Memory stats:** `GET http://localhost:8000/memory/stats/` → memory and LLM stats
-
----
+See [architecture](SYSTEM_ARCHITECTURE.md) for implementation details and limitations. The [original engineering review](megatron-engineering-review/README.md) describes the earlier commit and future goals.
